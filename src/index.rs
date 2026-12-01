@@ -18,6 +18,9 @@ pub const CHUNK_OVERLAP_CHARS: usize = 200;
 /// Stored in DB meta; bump when chunking rules change so incremental index
 /// re-embeds even if file bytes look the same.
 pub const CHUNKER_VERSION: &str = "4";
+/// Largest non-Markdown file indexed. Such files are stored whole as a single
+/// chunk, so this bounds both the database row and a `get_document` response.
+pub const MAX_RAW_FILE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Chunk {
@@ -441,26 +444,115 @@ pub fn format_chunk_debug(c: &Chunk) -> String {
     format!("[{}] {} | {}", c.chunk_index, heading_path(c), preview)
 }
 
-/// Walk root and return chunks for every .md file.
+/// How a source file is turned into chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFormat {
+    /// Split by heading into embedded, searchable chunks.
+    Markdown,
+    /// Plain text, stored whole as one chunk.
+    Text,
+    /// YAML, validated and stored whole as one chunk.
+    Yaml,
+}
+
+impl SourceFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "md" | "markdown" => Some(Self::Markdown),
+            "txt" => Some(Self::Text),
+            "yaml" | "yml" => Some(Self::Yaml),
+            _ => None,
+        }
+    }
+
+    /// Value of the `format` metadata key on raw (non-Markdown) chunks.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Text => "text",
+            Self::Yaml => "yaml",
+        }
+    }
+}
+
+/// Chunks for one source file, according to its format.
+pub fn split_source(source_path: &str, content: &str, format: SourceFormat) -> Result<Vec<Chunk>> {
+    match format {
+        SourceFormat::Markdown => Ok(split_markdown(source_path, content)),
+        SourceFormat::Text | SourceFormat::Yaml => {
+            Ok(vec![raw_document(source_path, content, format)?])
+        }
+    }
+}
+
+/// A non-Markdown file as a single verbatim chunk. The text is never altered,
+/// so a caller can parse it and verify it against the `sha256` metadata.
+/// YAML is parsed here so a broken file fails the index, not its consumer.
+pub fn raw_document(source_path: &str, content: &str, format: SourceFormat) -> Result<Chunk> {
+    if content.len() > MAX_RAW_FILE_BYTES {
+        bail!(
+            "{source_path}: {} bytes exceeds the {} byte limit for {} files",
+            content.len(),
+            MAX_RAW_FILE_BYTES,
+            format.name()
+        );
+    }
+    if format == SourceFormat::Yaml {
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
+            .with_context(|| format!("{source_path}: invalid YAML"))?;
+    }
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("format".into(), format.name().into());
+    metadata.insert(
+        "sha256".into(),
+        format!("sha256:{}", hex::encode(Sha256::digest(content.as_bytes()))).into(),
+    );
+    metadata.insert(
+        "_chunk_id".into(),
+        stable_chunk_id(source_path, &[], content).into(),
+    );
+    Ok(Chunk {
+        source_path: source_path.to_string(),
+        chunk_index: 0,
+        text: content.to_string(),
+        headings: vec![],
+        metadata,
+    })
+}
+
+/// Whether a chunk holds a whole non-Markdown file verbatim.
+pub fn is_raw(metadata: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(
+        metadata.get("format").and_then(|v| v.as_str()),
+        Some(f) if f != SourceFormat::Markdown.name()
+    )
+}
+
+/// Walk root and return chunks for every supported file (.md, .markdown,
+/// .txt, .yaml, .yml).
 pub fn collect(root: &Path) -> Result<Vec<Chunk>> {
     let meta = fs::metadata(root).with_context(|| format!("stat {}", root.display()))?;
     let mut chunks = Vec::new();
 
-    let mut add_file = |path: &Path, rel: &str| -> Result<()> {
+    let mut add_file = |path: &Path, rel: &str, format: SourceFormat| -> Result<()> {
         let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        chunks.extend(split_markdown(rel, &data));
+        chunks.extend(split_source(rel, &data, format)?);
         Ok(())
     };
 
     if meta.is_file() {
-        if !is_markdown(root) {
-            bail!("{}: only .md files are supported", root.display());
-        }
+        let Some(format) = SourceFormat::from_path(root) else {
+            bail!(
+                "{}: only .md, .markdown, .txt, .yaml and .yml files are supported",
+                root.display()
+            );
+        };
         let name = root
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        add_file(root, &name)?;
+        add_file(root, &name, format)?;
         return Ok(chunks);
     }
 
@@ -482,24 +574,17 @@ pub fn collect(root: &Path) -> Result<Vec<Chunk>> {
             continue;
         }
         let path = entry.path();
-        if !is_markdown(path) {
+        let Some(format) = SourceFormat::from_path(path) else {
             continue;
-        }
+        };
         let rel = path
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .into_owned();
-        add_file(path, &rel)?;
+        add_file(path, &rel, format)?;
     }
     Ok(chunks)
-}
-
-fn is_markdown(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()),
-        Some(ref e) if e == "md" || e == "markdown"
-    )
 }
 
 #[cfg(test)]
@@ -824,5 +909,65 @@ Text.
         let plan = plan_index(&incoming, &existing, true, true);
         assert!(plan.skip.is_empty());
         assert_eq!(plan.embed, ["a.md"]);
+    }
+
+    #[test]
+    fn collect_stores_txt_and_yaml_whole_and_skips_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "---\n# rotation\nteams:\n  - name: storage\n    lead: \"Alice\"\n";
+        std::fs::create_dir(dir.path().join("teams")).unwrap();
+        std::fs::write(dir.path().join("teams/oncall.yaml"), yaml).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "# not a heading\n\nplain").unwrap();
+        std::fs::write(dir.path().join("guide.md"), "# Guide\n\nBody").unwrap();
+        std::fs::write(dir.path().join("data.json"), "{}").unwrap();
+
+        let mut chunks = collect(dir.path()).unwrap();
+        chunks.sort_by(|a, b| a.source_path.cmp(&b.source_path));
+        let paths: Vec<&str> = chunks.iter().map(|c| c.source_path.as_str()).collect();
+        assert_eq!(paths, ["guide.md", "notes.txt", "teams/oncall.yaml"]);
+
+        let oncall = &chunks[2];
+        assert_eq!(oncall.text, yaml, "raw files must be stored byte-for-byte");
+        assert_eq!(oncall.chunk_index, 0);
+        assert!(oncall.headings.is_empty());
+        assert_eq!(oncall.metadata["format"], "yaml");
+        assert_eq!(
+            oncall.metadata["sha256"],
+            format!("sha256:{}", hex::encode(Sha256::digest(yaml.as_bytes())))
+        );
+        assert!(is_raw(&oncall.metadata));
+        assert_eq!(chunks[1].metadata["format"], "text");
+        assert_eq!(chunks[1].headings, Vec::<String>::new());
+        assert!(!is_raw(&chunks[0].metadata));
+    }
+
+    #[test]
+    fn invalid_yaml_fails_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.yml"), "rules: [unterminated").unwrap();
+        let err = collect(dir.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bad.yml: invalid YAML"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn oversized_raw_file_is_rejected() {
+        let big = "a".repeat(MAX_RAW_FILE_BYTES + 1);
+        assert!(raw_document("big.txt", &big, SourceFormat::Text).is_err());
+        let fits = "a".repeat(MAX_RAW_FILE_BYTES);
+        assert!(raw_document("fits.txt", &fits, SourceFormat::Text).is_ok());
+    }
+
+    #[test]
+    fn single_file_input_accepts_supported_formats_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("one.yaml");
+        std::fs::write(&yaml, "a: 1\n").unwrap();
+        assert_eq!(collect(&yaml).unwrap()[0].source_path, "one.yaml");
+        let json = dir.path().join("one.json");
+        std::fs::write(&json, "{}").unwrap();
+        assert!(collect(&json).is_err());
     }
 }

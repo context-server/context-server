@@ -24,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Index markdown into the SQLite database
+    /// Index Markdown (plus whole .txt and .yaml files) into the SQLite database
     Index {
         /// Markdown file or directory
         #[arg(long)]
@@ -343,7 +343,7 @@ fn run_index(
 
 fn validate_collected_chunks(chunk_count: usize, sync: bool) -> Result<()> {
     if chunk_count == 0 && !sync {
-        bail!("no markdown chunks found; pass --sync to reconcile an empty corpus");
+        bail!("no indexable files found; pass --sync to reconcile an empty corpus");
     }
     Ok(())
 }
@@ -458,7 +458,9 @@ fn run_get(db_spec: String, path: String, chunk: Option<usize>) -> Result<()> {
             }
             for d in docs {
                 print_chunk(d);
-                println!();
+                if !index::is_raw(&d.metadata) {
+                    println!();
+                }
             }
         }
     }
@@ -466,6 +468,10 @@ fn run_get(db_spec: String, path: String, chunk: Option<usize>) -> Result<()> {
 }
 
 fn print_chunk(d: &store::Document) {
+    if index::is_raw(&d.metadata) {
+        print!("{}", d.text);
+        return;
+    }
     if !d.headings.is_empty() {
         println!(
             "{}#{} [{}]",

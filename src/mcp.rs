@@ -306,7 +306,7 @@ impl ContextService {
     }
 
     #[tool(
-        description = "Fetch a full indexed chunk by citation for quoting. Pass source_path and chunk_index from a search hit (path#N). Omit chunk_index to return every chunk in that file."
+        description = "Fetch a full indexed chunk by citation for quoting. Pass source_path and chunk_index from a search hit (path#N). Omit chunk_index to return every chunk in that file. Indexed .txt and .yaml files are one chunk and are returned verbatim after a Citation/Format/SHA-256 header and a --- line."
     )]
     fn get_document(
         &self,
@@ -362,7 +362,14 @@ impl ServerHandler for ContextService {
     }
 }
 
+/// Characters of a raw (whole-file) chunk shown in a search hit. The full file
+/// is available through get_document.
+const RAW_HIT_PREVIEW_CHARS: usize = 1800;
+
 fn format_document(d: &crate::store::Document) -> String {
+    if crate::index::is_raw(&d.metadata) {
+        return format_raw_document(d);
+    }
     let heading = if d.headings.is_empty() {
         String::new()
     } else {
@@ -377,6 +384,27 @@ fn format_document(d: &crate::store::Document) -> String {
     format!(
         "Citation: {}#{}\n{}{}---\n{}\n",
         d.source_path, d.chunk_index, provenance, heading, d.text
+    )
+}
+
+/// A whole non-Markdown file: a fixed header, a `---` line, then the file
+/// text byte-for-byte, so callers can strip the header, parse the body and
+/// check it against the SHA-256 line.
+fn format_raw_document(d: &crate::store::Document) -> String {
+    let field = |key: &str| {
+        d.metadata
+            .get(key)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    format!(
+        "Citation: {}#{}\nFormat: {}\nSHA-256: {}\n---\n{}",
+        d.source_path,
+        d.chunk_index,
+        field("format"),
+        field("sha256"),
+        d.text
     )
 }
 
@@ -407,11 +435,22 @@ fn format_hits(query: &str, hits: &[crate::search::ResultHit]) -> String {
             h.chunk_index,
             heading,
             chunk_id,
-            h.text
+            hit_text(h)
         ));
     }
     out.push_str("\nUse get_document with source_path and chunk_index to fetch a full citation.\n");
     out
+}
+
+fn hit_text(h: &crate::search::ResultHit) -> String {
+    if !crate::index::is_raw(&h.metadata) || h.text.chars().count() <= RAW_HIT_PREVIEW_CHARS {
+        return h.text.clone();
+    }
+    let preview: String = h.text.chars().take(RAW_HIT_PREVIEW_CHARS).collect();
+    format!(
+        "{preview}\n… (truncated; get_document {} returns the whole file)",
+        h.source_path
+    )
 }
 
 #[cfg(test)]
@@ -487,5 +526,50 @@ mod tests {
             try_reload(&path, &mut last).is_none(),
             "subsequent reload skipped once stamp is recorded"
         );
+    }
+
+    #[test]
+    fn raw_documents_are_returned_verbatim_after_a_header() {
+        let yaml = "---\nrules:\n  - id: a\n";
+        let c = crate::index::raw_document("teams/a.yaml", yaml, crate::index::SourceFormat::Yaml)
+            .unwrap();
+        let doc = crate::store::Document {
+            id: 1,
+            source_path: c.source_path.clone(),
+            chunk_index: 0,
+            text: c.text.clone(),
+            headings: vec![],
+            metadata: c.metadata.clone(),
+            vector: vec![],
+        };
+        let out = format_document(&doc);
+        let sha = c.metadata["sha256"].as_str().unwrap();
+        assert_eq!(
+            out,
+            format!("Citation: teams/a.yaml#0\nFormat: yaml\nSHA-256: {sha}\n---\n{yaml}")
+        );
+        let (_, body) = out.split_once("\n---\n").unwrap();
+        assert_eq!(body, yaml);
+    }
+
+    #[test]
+    fn search_hits_truncate_raw_files_only() {
+        let long = "word ".repeat(RAW_HIT_PREVIEW_CHARS);
+        let raw =
+            crate::index::raw_document("big.txt", &long, crate::index::SourceFormat::Text).unwrap();
+        let hit = |metadata| crate::search::ResultHit {
+            score: 1.0,
+            dense_score: 1.0,
+            lexical_score: 1.0,
+            source_path: "big.txt".into(),
+            chunk_index: 0,
+            headings: vec![],
+            metadata,
+            text: long.clone(),
+        };
+        let shown = hit_text(&hit(raw.metadata.clone()));
+        assert!(shown.len() < long.len());
+        assert!(shown.ends_with("get_document big.txt returns the whole file)"));
+        assert_eq!(hit_text(&hit(serde_json::Map::new())), long);
     }
 }

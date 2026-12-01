@@ -124,9 +124,11 @@ Reload MCP after editing. Re-index when content changes, then restart the MCP se
 
 ## What it indexes
 
-Only `.md` / `.markdown`. Chunks on `#` / `##` / `###`, keeps the heading path on each chunk, and splits long sections with overlap.
+`.md` / `.markdown`: chunks on `#` / `##` / `###`, keeps the heading path on each chunk, and splits long sections with overlap.
 
-Convert structured sources (YAML, etc.) to prose **before** indexing. Fenced YAML searches poorly; a short paragraph that keeps names, roles, and relationships together works much better.
+`.txt` / `.yaml` / `.yml`: stored **whole and unchanged** as a single chunk (`#0`), up to 256 KiB. Use these for files a tool or agent needs to read exactly, such as a checklist or config kept next to the docs that describe it. YAML is parsed at index time, so a broken file fails `index` rather than its consumer. Each such chunk carries `format` and `sha256` (of the file bytes) metadata, so a consumer can record exactly which revision it used. Other extensions are ignored.
+
+Raw files are embedded and searchable, but only the start of a long file reaches the embedding model. For knowledge you want *found* by search, prose still works much better than structured data: a short paragraph that keeps names, roles, and relationships together searches far better than YAML.
 
 Try the sample set:
 
@@ -161,6 +163,18 @@ context-server get --db context.db --path teams/storage.md --chunk 0
 | `get_document` | Full chunk by citation (`source_path` + `chunk_index`), or all chunks for a path |
 
 Search hits cite chunks as `source_path#chunk_index`. Call `get_document` to pull the full text for quoting.
+
+For a `.txt` or `.yaml` file, `get_document` returns a short header followed by the file exactly as indexed:
+
+```text
+Citation: teams/oncall.yaml#0
+Format: yaml
+SHA-256: sha256:…
+---
+<file contents, byte-for-byte>
+```
+
+Split on the first `\n---\n` to get the body. Search hits show at most the first 1,800 characters of such a file. `context-server get --path <file>` prints the body alone.
 
 ## Remote database (GCS)
 
