@@ -507,8 +507,12 @@ pub fn raw_document(source_path: &str, content: &str, format: SourceFormat) -> R
         );
     }
     if format == SourceFormat::Yaml {
-        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
-            .with_context(|| format!("{source_path}: invalid YAML"))?;
+        // A file may hold several `---`-separated documents; check each one.
+        use serde::Deserialize;
+        for document in serde_yaml_ng::Deserializer::from_str(content) {
+            serde_yaml_ng::Value::deserialize(document)
+                .with_context(|| format!("{source_path}: invalid YAML"))?;
+        }
     }
     let mut metadata = serde_json::Map::new();
     metadata.insert(RAW_FORMAT_KEY.into(), format.name().into());
@@ -992,5 +996,18 @@ Text.
                 "ordinary front matter is kept"
             );
         }
+    }
+
+    #[test]
+    fn multi_document_yaml_is_validated_per_document_and_kept_whole() {
+        let stream = "a: 1\n---\nb: 2\n";
+        let c = raw_document("multi.yaml", stream, SourceFormat::Yaml).unwrap();
+        assert_eq!(c.text, stream);
+        let broken = "a: 1\n---\nb: [unterminated\n";
+        let err = raw_document("multi.yaml", broken, SourceFormat::Yaml).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("multi.yaml: invalid YAML"),
+            "{err:#}"
+        );
     }
 }
