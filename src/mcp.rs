@@ -326,30 +326,7 @@ impl ContextService {
                 Some(d) => format_document(d),
                 None => format!("error: no chunk {path}#{idx}"),
             },
-            None => {
-                let docs = index.get_by_path(path);
-                if docs.is_empty() {
-                    return format!("error: no chunks for {path}");
-                }
-                // Bound the returned source to keep MCP responses within a hard
-                // limit even when chunk_index is omitted (a large file would
-                // otherwise produce an unbounded response).
-                const MAX_CHUNKS: usize = 50;
-                let shown = docs.len().min(MAX_CHUNKS);
-                let mut out = format!("{shown} of {} chunk(s) in {path}:\n", docs.len());
-                for d in &docs[..shown] {
-                    out.push('\n');
-                    out.push_str(&format_document(d));
-                    out.push('\n');
-                }
-                if docs.len() > shown {
-                    out.push_str(&format!(
-                        "\n… {} more chunk(s). Use chunk_index or get_chunk_by_id to fetch a specific one.\n",
-                        docs.len() - shown
-                    ));
-                }
-                out
-            }
+            None => format_path(path, &index.get_by_path(path)),
         }
     }
 }
@@ -360,6 +337,38 @@ impl ServerHandler for ContextService {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(self.instructions.lock().unwrap().clone())
     }
+}
+
+/// Every chunk of one source path, as returned when chunk_index is omitted.
+fn format_path(path: &str, docs: &[&crate::store::Document]) -> String {
+    if docs.is_empty() {
+        return format!("error: no chunks for {path}");
+    }
+    // A raw file is a single verbatim chunk; the listing wrapper
+    // would add text after it and break byte-for-byte parsing.
+    if let [doc] = docs {
+        if crate::index::is_raw(&doc.metadata) {
+            return format_document(doc);
+        }
+    }
+    // Bound the returned source to keep MCP responses within a hard
+    // limit even when chunk_index is omitted (a large file would
+    // otherwise produce an unbounded response).
+    const MAX_CHUNKS: usize = 50;
+    let shown = docs.len().min(MAX_CHUNKS);
+    let mut out = format!("{shown} of {} chunk(s) in {path}:\n", docs.len());
+    for d in &docs[..shown] {
+        out.push('\n');
+        out.push_str(&format_document(d));
+        out.push('\n');
+    }
+    if docs.len() > shown {
+        out.push_str(&format!(
+            "\n… {} more chunk(s). Use chunk_index or get_chunk_by_id to fetch a specific one.\n",
+            docs.len() - shown
+        ));
+    }
+    out
 }
 
 /// Characters of a raw (whole-file) chunk shown in a search hit. The full file
@@ -402,8 +411,8 @@ fn format_raw_document(d: &crate::store::Document) -> String {
         "Citation: {}#{}\nFormat: {}\nSHA-256: {}\n---\n{}",
         d.source_path,
         d.chunk_index,
-        field("format"),
-        field("sha256"),
+        field(crate::index::RAW_FORMAT_KEY),
+        field(crate::index::RAW_SHA256_KEY),
         d.text
     )
 }
@@ -543,7 +552,8 @@ mod tests {
             vector: vec![],
         };
         let out = format_document(&doc);
-        let sha = c.metadata["sha256"].as_str().unwrap();
+        assert_eq!(format_path("teams/a.yaml", &[&doc]), out);
+        let sha = c.metadata[crate::index::RAW_SHA256_KEY].as_str().unwrap();
         assert_eq!(
             out,
             format!("Citation: teams/a.yaml#0\nFormat: yaml\nSHA-256: {sha}\n---\n{yaml}")

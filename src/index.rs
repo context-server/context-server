@@ -21,6 +21,11 @@ pub const CHUNKER_VERSION: &str = "4";
 /// Largest non-Markdown file indexed. Such files are stored whole as a single
 /// chunk, so this bounds both the database row and a `get_document` response.
 pub const MAX_RAW_FILE_BYTES: usize = 256 * 1024;
+/// Metadata key naming a raw chunk's format. Index-owned: it is stripped from
+/// Markdown front matter so a document cannot pass itself off as a raw file.
+pub const RAW_FORMAT_KEY: &str = "_format";
+/// Metadata key holding the SHA-256 of a raw file's bytes. Also index-owned.
+pub const RAW_SHA256_KEY: &str = "_sha256";
 
 #[derive(Debug, Clone)]
 pub struct Chunk {
@@ -411,9 +416,12 @@ fn parse_front_matter(
     let Ok(value) = serde_yaml_ng::from_str::<serde_json::Value>(raw_yaml) else {
         return no_meta;
     };
-    let Some(metadata) = value.as_object().cloned() else {
+    let Some(mut metadata) = value.as_object().cloned() else {
         return no_meta;
     };
+    for key in [RAW_FORMAT_KEY, RAW_SHA256_KEY] {
+        metadata.remove(key);
+    }
     // Number of newlines consumed by the front matter block (the `---` fences
     // plus the YAML body). Source line metadata must be offset by this amount.
     let lines = caps[0].matches('\n').count();
@@ -466,7 +474,7 @@ impl SourceFormat {
         }
     }
 
-    /// Value of the `format` metadata key on raw (non-Markdown) chunks.
+    /// Value of the [`RAW_FORMAT_KEY`] metadata key on raw (non-Markdown) chunks.
     pub fn name(self) -> &'static str {
         match self {
             Self::Markdown => "markdown",
@@ -487,7 +495,7 @@ pub fn split_source(source_path: &str, content: &str, format: SourceFormat) -> R
 }
 
 /// A non-Markdown file as a single verbatim chunk. The text is never altered,
-/// so a caller can parse it and verify it against the `sha256` metadata.
+/// so a caller can parse it and verify it against the [`RAW_SHA256_KEY`] metadata.
 /// YAML is parsed here so a broken file fails the index, not its consumer.
 pub fn raw_document(source_path: &str, content: &str, format: SourceFormat) -> Result<Chunk> {
     if content.len() > MAX_RAW_FILE_BYTES {
@@ -503,9 +511,9 @@ pub fn raw_document(source_path: &str, content: &str, format: SourceFormat) -> R
             .with_context(|| format!("{source_path}: invalid YAML"))?;
     }
     let mut metadata = serde_json::Map::new();
-    metadata.insert("format".into(), format.name().into());
+    metadata.insert(RAW_FORMAT_KEY.into(), format.name().into());
     metadata.insert(
-        "sha256".into(),
+        RAW_SHA256_KEY.into(),
         format!("sha256:{}", hex::encode(Sha256::digest(content.as_bytes()))).into(),
     );
     metadata.insert(
@@ -524,7 +532,7 @@ pub fn raw_document(source_path: &str, content: &str, format: SourceFormat) -> R
 /// Whether a chunk holds a whole non-Markdown file verbatim.
 pub fn is_raw(metadata: &serde_json::Map<String, serde_json::Value>) -> bool {
     matches!(
-        metadata.get("format").and_then(|v| v.as_str()),
+        metadata.get(RAW_FORMAT_KEY).and_then(|v| v.as_str()),
         Some(f) if f != SourceFormat::Markdown.name()
     )
 }
@@ -930,13 +938,13 @@ Text.
         assert_eq!(oncall.text, yaml, "raw files must be stored byte-for-byte");
         assert_eq!(oncall.chunk_index, 0);
         assert!(oncall.headings.is_empty());
-        assert_eq!(oncall.metadata["format"], "yaml");
+        assert_eq!(oncall.metadata[RAW_FORMAT_KEY], "yaml");
         assert_eq!(
-            oncall.metadata["sha256"],
+            oncall.metadata[RAW_SHA256_KEY],
             format!("sha256:{}", hex::encode(Sha256::digest(yaml.as_bytes())))
         );
         assert!(is_raw(&oncall.metadata));
-        assert_eq!(chunks[1].metadata["format"], "text");
+        assert_eq!(chunks[1].metadata[RAW_FORMAT_KEY], "text");
         assert_eq!(chunks[1].headings, Vec::<String>::new());
         assert!(!is_raw(&chunks[0].metadata));
     }
@@ -969,5 +977,20 @@ Text.
         let json = dir.path().join("one.json");
         std::fs::write(&json, "{}").unwrap();
         assert!(collect(&json).is_err());
+    }
+
+    #[test]
+    fn front_matter_cannot_mark_markdown_as_raw() {
+        let md = "---\n_format: text\n_sha256: forged\nformat: text\n---\n# Title\n\nBody\n";
+        let chunks = split_markdown("doc.md", md);
+        assert!(!chunks.is_empty());
+        for c in &chunks {
+            assert!(!is_raw(&c.metadata));
+            assert!(!c.metadata.contains_key(RAW_SHA256_KEY));
+            assert_eq!(
+                c.metadata["format"], "text",
+                "ordinary front matter is kept"
+            );
+        }
     }
 }

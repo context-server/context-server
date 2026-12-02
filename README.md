@@ -126,7 +126,7 @@ Reload MCP after editing. Re-index when content changes, then restart the MCP se
 
 `.md` / `.markdown`: chunks on `#` / `##` / `###`, keeps the heading path on each chunk, and splits long sections with overlap.
 
-`.txt` / `.yaml` / `.yml`: stored **whole and unchanged** as a single chunk (`#0`), up to 256 KiB. Use these for files a tool or agent needs to read exactly, such as a checklist or config kept next to the docs that describe it. YAML is parsed at index time, so a broken file fails `index` rather than its consumer. Each such chunk carries `format` and `sha256` (of the file bytes) metadata, so a consumer can record exactly which revision it used. Other extensions are ignored.
+`.txt` / `.yaml` / `.yml`: stored **whole and unchanged** as a single chunk (`#0`), up to 256 KiB. Use these for files a tool or agent needs to read exactly, such as a checklist or config kept next to the docs that describe it. YAML is parsed at index time, so a broken file fails `index` rather than its consumer. Each such chunk carries `_format` and `_sha256` (of the file bytes) metadata, so a consumer can record exactly which revision it used. Other extensions are ignored.
 
 Raw files are embedded and searchable, but only the start of a long file reaches the embedding model. For knowledge you want *found* by search, prose still works much better than structured data: a short paragraph that keeps names, roles, and relationships together searches far better than YAML.
 
