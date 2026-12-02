@@ -1,4 +1,3 @@
-mod artifacts;
 mod bm25;
 mod embed;
 mod eval;
@@ -25,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Index markdown into the SQLite database
+    /// Index Markdown (plus whole .txt and .yaml files) into the SQLite database
     Index {
         /// Markdown file or directory
         #[arg(long)]
@@ -58,9 +57,6 @@ enum Commands {
         /// `gs://projects/PROJECT/buckets/BUCKET/objects/OBJECT`
         #[arg(long, default_value = "context.db")]
         db: String,
-        /// Optional JSON object mapping artifact names to JSON objects
-        #[arg(long)]
-        artifacts: Option<PathBuf>,
     },
     /// Search the database (CLI)
     Search {
@@ -151,9 +147,9 @@ fn main() -> Result<()> {
             instructions,
             instructions_file,
         }),
-        Commands::Serve { db, artifacts } => {
+        Commands::Serve { db } => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_serve(db, artifacts))
+            rt.block_on(run_serve(db))
         }
         Commands::Search {
             db,
@@ -347,7 +343,7 @@ fn run_index(
 
 fn validate_collected_chunks(chunk_count: usize, sync: bool) -> Result<()> {
     if chunk_count == 0 && !sync {
-        bail!("no markdown chunks found; pass --sync to reconcile an empty corpus");
+        bail!("no indexable files found; pass --sync to reconcile an empty corpus");
     }
     Ok(())
 }
@@ -362,7 +358,7 @@ fn validate_index_mode(sync: bool, migration_required: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_serve(db_spec: String, manifest: Option<PathBuf>) -> Result<()> {
+async fn run_serve(db_spec: String) -> Result<()> {
     use rmcp::ServiceExt;
 
     tracing_subscriber::fmt()
@@ -374,11 +370,6 @@ async fn run_serve(db_spec: String, manifest: Option<PathBuf>) -> Result<()> {
         .with_ansi(false)
         .init();
 
-    let artifacts = manifest
-        .as_deref()
-        .map(artifacts::Artifacts::load)
-        .transpose()?
-        .unwrap_or_default();
     let db_path = remote::resolve_db(&db_spec).await?;
     let db = store::Db::open_read_only(&db_path)?;
     let n = db.count()?;
@@ -390,7 +381,7 @@ async fn run_serve(db_spec: String, manifest: Option<PathBuf>) -> Result<()> {
     }
     let index = search::Index::load(&db)?;
     let embedder = embed::Embedder::new()?;
-    let service = mcp::ContextService::new(db, index, embedder, db_path.clone(), artifacts);
+    let service = mcp::ContextService::new(db, index, embedder, db_path.clone());
 
     eprintln!(
         "context-server: serving MCP stdio ({} chunks from {}, hybrid search, {})",
@@ -467,7 +458,9 @@ fn run_get(db_spec: String, path: String, chunk: Option<usize>) -> Result<()> {
             }
             for d in docs {
                 print_chunk(d);
-                println!();
+                if !index::is_raw(&d.metadata) {
+                    println!();
+                }
             }
         }
     }
@@ -475,6 +468,10 @@ fn run_get(db_spec: String, path: String, chunk: Option<usize>) -> Result<()> {
 }
 
 fn print_chunk(d: &store::Document) {
+    if index::is_raw(&d.metadata) {
+        print!("{}", d.text);
+        return;
+    }
     if !d.headings.is_empty() {
         println!(
             "{}#{} [{}]",
