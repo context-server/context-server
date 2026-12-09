@@ -71,6 +71,7 @@ pub struct ContextService {
     db_stamp: Mutex<Option<DbStamp>>,
     embedder: Mutex<Embedder>,
     instructions: Mutex<String>,
+    source_url: Option<String>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -147,8 +148,15 @@ impl ContextService {
             db_stamp: Mutex::new(db_stamp),
             embedder: Mutex::new(embedder),
             instructions: Mutex::new(instructions),
+            source_url: None,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Base web address of the sources; chunks then carry a `URL:` line.
+    pub fn with_source_url(mut self, base: Option<String>) -> Self {
+        self.source_url = base.filter(|b| !b.trim().is_empty());
+        self
     }
 
     /// If a separate `index` process rewrote the on-disk DB since we last
@@ -246,7 +254,7 @@ impl ContextService {
             Err(_) => return "error: index lock poisoned; restart the server".into(),
         };
         match index.query_filtered(&mut emb, &query, limit, SearchMode::Hybrid, &filter) {
-            Ok(hits) => format_hits(&query, &hits),
+            Ok(hits) => format_hits(&query, &hits, self.source_url.as_deref()),
             Err(e) => format!("error: {e:#}"),
         }
     }
@@ -300,7 +308,7 @@ impl ContextService {
             Err(_) => return "error: index lock poisoned; restart the server".into(),
         };
         match index.get_by_chunk_id(chunk_id.trim()) {
-            Some(document) => format_document(document),
+            Some(document) => format_document(document, self.source_url.as_deref()),
             None => format!("error: no chunk with id {}", chunk_id.trim()),
         }
     }
@@ -323,10 +331,10 @@ impl ContextService {
         let index = self.index.lock().unwrap();
         match chunk_index {
             Some(idx) => match index.get(path, idx) {
-                Some(d) => format_document(d),
+                Some(d) => format_document(d, self.source_url.as_deref()),
                 None => format!("error: no chunk {path}#{idx}"),
             },
-            None => format_path(path, &index.get_by_path(path)),
+            None => format_path(path, &index.get_by_path(path), self.source_url.as_deref()),
         }
     }
 }
@@ -340,7 +348,7 @@ impl ServerHandler for ContextService {
 }
 
 /// Every chunk of one source path, as returned when chunk_index is omitted.
-fn format_path(path: &str, docs: &[&crate::store::Document]) -> String {
+fn format_path(path: &str, docs: &[&crate::store::Document], base: Option<&str>) -> String {
     if docs.is_empty() {
         return format!("error: no chunks for {path}");
     }
@@ -348,7 +356,7 @@ fn format_path(path: &str, docs: &[&crate::store::Document]) -> String {
     // would add text after it and break byte-for-byte parsing.
     if let [doc] = docs {
         if crate::index::is_raw(&doc.metadata) {
-            return format_document(doc);
+            return format_document(doc, base);
         }
     }
     // Bound the returned source to keep MCP responses within a hard
@@ -359,7 +367,7 @@ fn format_path(path: &str, docs: &[&crate::store::Document]) -> String {
     let mut out = format!("{shown} of {} chunk(s) in {path}:\n", docs.len());
     for d in &docs[..shown] {
         out.push('\n');
-        out.push_str(&format_document(d));
+        out.push_str(&format_document(d, base));
         out.push('\n');
     }
     if docs.len() > shown {
@@ -375,9 +383,66 @@ fn format_path(path: &str, docs: &[&crate::store::Document]) -> String {
 /// is available through get_document.
 const RAW_HIT_PREVIEW_CHARS: usize = 1800;
 
-fn format_document(d: &crate::store::Document) -> String {
+/// Web address of a chunk: `base` + source path + `#anchor` of its deepest
+/// heading, using GitLab's and GitHub's anchor rule. Repeated headings in one
+/// file get no `-1` suffix here.
+pub fn source_url(base: &str, path: &str, headings: &[String]) -> String {
+    let mut url = String::from(base);
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    url.push_str(&encode_path(path.trim_start_matches('/')));
+    if let Some(last) = headings.last() {
+        let anchor = heading_anchor(last);
+        if !anchor.is_empty() {
+            url.push('#');
+            url.push_str(&anchor);
+        }
+    }
+    url
+}
+
+/// Percent-encode a source path for a URL, keeping `/` separators, so names
+/// such as `a#b.md` or `my notes.md` still address the file.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn heading_anchor(heading: &str) -> String {
+    // GitLab and GitHub: drop punctuation, then each space becomes a hyphen
+    // (no collapsing: "A — B" is "a--b").
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                Some(c)
+            } else if c == ' ' {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn url_line(base: Option<&str>, path: &str, headings: &[String]) -> String {
+    base.map(|b| format!("URL: {}\n", source_url(b, path, headings)))
+        .unwrap_or_default()
+}
+
+fn format_document(d: &crate::store::Document, base: Option<&str>) -> String {
     if crate::index::is_raw(&d.metadata) {
-        return format_raw_document(d);
+        return format_raw_document(d, base);
     }
     let heading = if d.headings.is_empty() {
         String::new()
@@ -391,15 +456,20 @@ fn format_document(d: &crate::store::Document) -> String {
         .map(|id| format!("Chunk ID: {id}\n"))
         .unwrap_or_default();
     format!(
-        "Citation: {}#{}\n{}{}---\n{}\n",
-        d.source_path, d.chunk_index, provenance, heading, d.text
+        "Citation: {}#{}\n{}{}{}---\n{}\n",
+        d.source_path,
+        d.chunk_index,
+        url_line(base, &d.source_path, &d.headings),
+        provenance,
+        heading,
+        d.text
     )
 }
 
 /// A whole non-Markdown file: a fixed header, a `---` line, then the file
 /// text byte-for-byte, so callers can strip the header, parse the body and
 /// check it against the SHA-256 line.
-fn format_raw_document(d: &crate::store::Document) -> String {
+fn format_raw_document(d: &crate::store::Document, base: Option<&str>) -> String {
     let field = |key: &str| {
         d.metadata
             .get(key)
@@ -408,16 +478,17 @@ fn format_raw_document(d: &crate::store::Document) -> String {
             .to_string()
     };
     format!(
-        "Citation: {}#{}\nFormat: {}\nSHA-256: {}\n---\n{}",
+        "Citation: {}#{}\n{}Format: {}\nSHA-256: {}\n---\n{}",
         d.source_path,
         d.chunk_index,
+        url_line(base, &d.source_path, &[]),
         field(crate::index::RAW_FORMAT_KEY),
         field(crate::index::RAW_SHA256_KEY),
         d.text
     )
 }
 
-fn format_hits(query: &str, hits: &[crate::search::ResultHit]) -> String {
+fn format_hits(query: &str, hits: &[crate::search::ResultHit], base: Option<&str>) -> String {
     let mut out = format!("Results for {query:?} (hybrid):\n");
     if hits.is_empty() {
         out.push_str("(no hits)\n");
@@ -435,7 +506,7 @@ fn format_hits(query: &str, hits: &[crate::search::ResultHit]) -> String {
             format!(" [{}]", h.headings.join(" > "))
         };
         out.push_str(&format!(
-            "\n{}. score={:.4} (dense={:.4} lexical={:.4})  {}#{}{} id={}\n{}\n",
+            "\n{}. score={:.4} (dense={:.4} lexical={:.4})  {}#{}{} id={}\n{}{}\n",
             i + 1,
             h.score,
             h.dense_score,
@@ -444,6 +515,7 @@ fn format_hits(query: &str, hits: &[crate::search::ResultHit]) -> String {
             h.chunk_index,
             heading,
             chunk_id,
+            url_line(base, &h.source_path, &h.headings),
             hit_text(h)
         ));
     }
@@ -464,6 +536,41 @@ fn hit_text(h: &crate::search::ResultHit) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_urls_point_at_the_deepest_heading() {
+        let h = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(heading_anchor("Stage: design"), "stage-design");
+        assert_eq!(
+            heading_anchor("Requirements → AC trickle-down"),
+            "requirements--ac-trickle-down"
+        );
+        assert_eq!(
+            heading_anchor("PM — groom-feature (assessment can run at any status)"),
+            "pm--groom-feature-assessment-can-run-at-any-status"
+        );
+        assert_eq!(
+            heading_anchor("What it MUST cover (v2)"),
+            "what-it-must-cover-v2"
+        );
+        assert_eq!(
+            source_url(
+                "https://x/blob/main/content",
+                "org/a.md",
+                &h(&["Feature Lifecycle", "Stage: design"])
+            ),
+            "https://x/blob/main/content/org/a.md#stage-design"
+        );
+        assert_eq!(
+            source_url("https://x/c/", "rules/f.yaml", &[]),
+            "https://x/c/rules/f.yaml"
+        );
+        assert_eq!(url_line(None, "a.md", &[]), "");
+        assert_eq!(
+            source_url("https://x/c", "guides/a#b c.md", &h(&["Policy"])),
+            "https://x/c/guides/a%23b%20c.md#policy"
+        );
+    }
+
     use super::*;
     use crate::embed;
     use crate::index::Chunk;
@@ -551,8 +658,8 @@ mod tests {
             metadata: c.metadata.clone(),
             vector: vec![],
         };
-        let out = format_document(&doc);
-        assert_eq!(format_path("teams/a.yaml", &[&doc]), out);
+        let out = format_document(&doc, None);
+        assert_eq!(format_path("teams/a.yaml", &[&doc], None), out);
         let sha = c.metadata[crate::index::RAW_SHA256_KEY].as_str().unwrap();
         assert_eq!(
             out,

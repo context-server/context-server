@@ -176,6 +176,23 @@ SHA-256: sha256:…
 
 Split on the first `\n---\n` to get the body. Search hits show at most the first 1,800 characters of such a file. `context-server get --path <file>` prints the body alone.
 
+### Source links
+
+Pass `serve --source-url <base>` when the indexed folder is published somewhere browsable. Every chunk returned by `semantic_search` and `get_document` then carries a `URL:` line: the base, the source path, and the anchor of the chunk's deepest heading (GitLab and GitHub anchor rules). Agents can cite that link instead of building one.
+
+```bash
+context-server serve --db context.db \
+  --source-url https://github.com/org/docs/blob/main/docs/
+```
+
+```text
+Citation: guides/backports.md#2
+URL: https://github.com/org/docs/blob/main/docs/guides/backports.md#cherry-picking
+Headings: Backports > Cherry-picking
+---
+…
+```
+
 ## Remote database (GCS)
 
 `serve` and `search` accept a `gs://` URI. The object is cached under `$XDG_CACHE_HOME/context-server/dbs/` (or `~/.cache/...`). `index` still writes a local path only.
