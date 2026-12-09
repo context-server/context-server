@@ -57,6 +57,12 @@ enum Commands {
         /// `gs://projects/PROJECT/buckets/BUCKET/objects/OBJECT`
         #[arg(long, default_value = "context.db")]
         db: String,
+        /// Web address of the indexed sources (e.g.
+        /// `https://gitlab.com/org/repo/-/blob/main/content/`). When set, each
+        /// chunk carries a `URL:` line: this base + its source path + the
+        /// anchor of its deepest heading (GitLab/GitHub heading-anchor rules).
+        #[arg(long)]
+        source_url: Option<String>,
     },
     /// Search the database (CLI)
     Search {
@@ -147,9 +153,9 @@ fn main() -> Result<()> {
             instructions,
             instructions_file,
         }),
-        Commands::Serve { db } => {
+        Commands::Serve { db, source_url } => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_serve(db))
+            rt.block_on(run_serve(db, source_url))
         }
         Commands::Search {
             db,
@@ -358,7 +364,7 @@ fn validate_index_mode(sync: bool, migration_required: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_serve(db_spec: String) -> Result<()> {
+async fn run_serve(db_spec: String, source_url: Option<String>) -> Result<()> {
     use rmcp::ServiceExt;
 
     tracing_subscriber::fmt()
@@ -381,7 +387,8 @@ async fn run_serve(db_spec: String) -> Result<()> {
     }
     let index = search::Index::load(&db)?;
     let embedder = embed::Embedder::new()?;
-    let service = mcp::ContextService::new(db, index, embedder, db_path.clone());
+    let service =
+        mcp::ContextService::new(db, index, embedder, db_path.clone()).with_source_url(source_url);
 
     eprintln!(
         "context-server: serving MCP stdio ({} chunks from {}, hybrid search, {})",
