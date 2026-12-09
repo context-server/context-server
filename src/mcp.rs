@@ -391,7 +391,7 @@ pub fn source_url(base: &str, path: &str, headings: &[String]) -> String {
     if !url.ends_with('/') {
         url.push('/');
     }
-    url.push_str(path.trim_start_matches('/'));
+    url.push_str(&encode_path(path.trim_start_matches('/')));
     if let Some(last) = headings.last() {
         let anchor = heading_anchor(last);
         if !anchor.is_empty() {
@@ -400,6 +400,20 @@ pub fn source_url(base: &str, path: &str, headings: &[String]) -> String {
         }
     }
     url
+}
+
+/// Percent-encode a source path for a URL, keeping `/` separators, so names
+/// such as `a#b.md` or `my notes.md` still address the file.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub fn heading_anchor(heading: &str) -> String {
@@ -551,6 +565,10 @@ mod tests {
             "https://x/c/rules/f.yaml"
         );
         assert_eq!(url_line(None, "a.md", &[]), "");
+        assert_eq!(
+            source_url("https://x/c", "guides/a#b c.md", &h(&["Policy"])),
+            "https://x/c/guides/a%23b%20c.md#policy"
+        );
     }
 
     use super::*;
